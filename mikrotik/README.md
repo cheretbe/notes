@@ -177,6 +177,9 @@ add disabled=yes name="Reboot at specified time" on-event="/system reboot" \
     start-date=[/system clock get date] start-time=23:00:00
 ```
 
+Dual WAN setup (per-WAN routing tables, replies through the WAN a connection came in on, WireGuard
+pinned to one WAN): https://github.com/cheretbe/mikrotik-scripts/blob/master/failover/README.md#router-setup
+
 VPN mangle setup example
 ```
 /ip route
