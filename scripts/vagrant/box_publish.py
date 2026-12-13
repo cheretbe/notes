@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
+"""Publish a box to a self-hosted static Vagrant registry.
 
-# pylint: disable=invalid-name,missing-module-docstring,missing-function-docstring
+The box is uploaded with rsync over ssh (the ssh agent must hold a key for a user with write
+access), then the <org>/<box>/metadata.json catalog is updated and registry-index is run on the
+registry host. Layout: <org>/<box>/versions/<version>/providers/<provider>/<arch>/vagrant.box
+"""
+
+# pylint: disable=invalid-name,missing-function-docstring
 
 import sys
 import os
+import re
+import json
+import shlex
+import shutil
+import hashlib
 import argparse
 import datetime
 import pathlib
 import subprocess
-import requests
 import questionary
 import packaging.version
 
@@ -32,6 +42,11 @@ def normalize_routeros_version(version_str):
         parts.append("0")
 
     return packaging.version.Version(".".join(parts))
+
+
+def version_key(version):
+    """Sort key for catalog versions, same as registry-index on the registry host."""
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"[.\-+]", version)]
 
 
 def ask_for_confirmation(prompt, batch_mode, default):
@@ -99,41 +114,11 @@ def select_box_file(batch_mode):
     return str(selected)
 
 
-def setup_hcp_credentials(options):
-    client_id = options.hcp_client_id or os.environ.get("HCP_CLIENT_ID", "")
-    client_secret = options.hcp_client_secret or os.environ.get("HCP_CLIENT_SECRET", "")
-
-    if not (client_id and client_secret):
-        if options.batch:
-            sys.exit("Cannot prompt for HCP credentials in batch mode")
-        print("Enter Hashicorp Cloud Portal credentials")
-        client_id = questionary.text("HCP client ID:", default=client_id).ask()
-        if client_id is None:
-            sys.exit(1)
-        client_secret = questionary.password("HCP client secret:", default=client_secret).ask()
-        if client_secret is None:
-            sys.exit(1)
-
-    if client_id:
-        os.environ["HCP_CLIENT_ID"] = client_id
-    if client_secret:
-        os.environ["HCP_CLIENT_SECRET"] = client_secret
-
-    print("Checking Vagrant Cloud login...")
-    if (
-        subprocess.call(
-            "vagrant cloud auth login --check",
-            shell=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-        )
-        != 0
-    ):
-        print("You are not currently logged in.")
-        sys.exit(
-            "Set HCP_CLIENT_ID, HCP_CLIENT_SECRET env variables or "
-            "use --hcp-client-id and --hcp-client-secret options for cloud auth to work"
-        )
+def check_prerequisites():
+    if shutil.which("rsync") is None:
+        sys.exit("rsync is not installed")
+    if subprocess.call(["ssh-add", "-l"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+        sys.exit("ssh agent is not running or has no keys. Start it and load a key with 'ssh-add'")
 
 
 def get_box_description(batch_mode, is_new_box):
@@ -159,21 +144,27 @@ def get_box_description(batch_mode, is_new_box):
     return box_description
 
 
-def get_current_cloud_box_version(cloud_user_name, box_name, provider):
-    print("Getting currently released version info")
-    current_version = ""
-    response = requests.get(f"https://app.vagrantup.com/api/v1/box/{cloud_user_name}/{box_name}").json()
-    if response.get("current_version", ""):
-        current_providers = [p["name"] for p in response["current_version"].get("providers", [])]
-        if provider in current_providers:
-            current_version = response["current_version"]["version"]
-    if current_version:
-        print(
-            f"Currently released version of '{cloud_user_name}/{box_name}' ({provider}): {current_version}"
-        )
-    else:
-        print(f"There is no currently released version of '{cloud_user_name}/{box_name}' ({provider})")
-    return current_version, (response.get("message", "") == "box not found")
+def ssh(options, command, **kwargs):
+    return subprocess.run(["ssh", options.ssh_target, command], check=True, **kwargs)
+
+
+def read_catalog(options, catalog_path):
+    """Returns the box catalog or None if the box doesn't exist yet."""
+    path = shlex.quote(catalog_path)
+    result = ssh(options, f"if [ -f {path} ]; then cat {path}; fi", stdout=subprocess.PIPE, text=True)
+    if not result.stdout.strip():
+        return None
+    return json.loads(result.stdout)
+
+
+def get_current_version(catalog, provider):
+    """The newest active version that has the provider."""
+    versions = [
+        v["version"]
+        for v in (catalog or {}).get("versions", [])
+        if v.get("status", "active") == "active" and any(p["name"] == provider for p in v.get("providers", []))
+    ]
+    return max(versions, key=version_key) if versions else ""
 
 
 def get_version_description(box_file, batch_mode):
@@ -195,41 +186,74 @@ def get_version_description(box_file, batch_mode):
     return version_description
 
 
-def publish_box(  # pylint: disable=too-many-arguments
-    box_file,
-    cloud_user_name,
-    box_name,
-    box_version,
-    box_description,
-    version_description,
-    provider,
-    dry_run_mode,
-):
-    print(f"Publishing '{box_file}' as '{cloud_user_name}/{box_name}'version {box_version}")
-    vagrant_parameters = [
-        "vagrant",
-        "cloud",
-        "publish",
-        f"{cloud_user_name}/{box_name}",
-        box_version,
-        provider,
-        box_file,
-        "--version-description",
-        version_description,
-        "--release",
-        "--force",
-    ]
+def sha256sum(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def update_catalog(catalog, tag, box_description, version, version_description, provider_entry):
+    """Returns a new catalog with the provider entry added to the version (replacing any existing
+    entry for the same provider and architecture)."""
+    catalog = json.loads(json.dumps(catalog or {"name": tag, "description": "", "versions": []}))
     if box_description:
-        vagrant_parameters += ["--short-description", box_description]
-    if dry_run_mode:
-        print("Dry-run mode is on. Skipping vagrant cloud call")
-        print(vagrant_parameters)
+        catalog["description"] = box_description
+
+    versions = catalog.setdefault("versions", [])
+    entry = next((v for v in versions if v["version"] == version), None)
+    if entry is None:
+        entry = {"version": version, "status": "active", "description": version_description, "providers": []}
+        versions.append(entry)
     else:
-        subprocess.check_call(vagrant_parameters)
+        entry["status"] = "active"
+        entry["description"] = version_description
+
+    providers = [
+        p for p in entry.get("providers", [])
+        if (p["name"], p.get("architecture", "unknown")) != (provider_entry["name"], provider_entry["architecture"])
+    ]
+    providers.append(dict(provider_entry))
+    # One default per provider name: the only architecture, otherwise amd64 (same as hcp-import)
+    for p in providers:
+        archs = [x.get("architecture", "unknown") for x in providers if x["name"] == p["name"]]
+        p["default_architecture"] = len(archs) == 1 or p.get("architecture") == "amd64"
+    entry["providers"] = sorted(providers, key=lambda p: (p["name"], p.get("architecture", "unknown")))
+
+    catalog["versions"] = sorted(versions, key=lambda v: version_key(v["version"]), reverse=True)
+    return catalog
+
+
+def publish_box(options, box_file, catalog_path, box_path, catalog):  # pylint: disable=too-many-arguments
+    rsync_cmd = [
+        "rsync", "-av", "--progress", "--mkpath", "--chmod=D2775,F664",
+        box_file, f"{options.ssh_target}:{box_path}",
+    ]
+    path = shlex.quote(catalog_path)
+    tmp_path = shlex.quote(catalog_path + ".tmp")
+    write_cmd = f"umask 002 && cat > {tmp_path} && mv {tmp_path} {path}"
+    index_cmd = "registry-index"
+    catalog_json = json.dumps(catalog, indent=2) + "\n"
+
+    if options.dry_run:
+        print("Dry-run mode is on. Skipping upload. Commands to be called:")
+        print("  " + shlex.join(rsync_cmd))
+        print("  " + shlex.join(["ssh", options.ssh_target, write_cmd]))
+        print("  " + shlex.join(["ssh", options.ssh_target, index_cmd]))
+        print("New catalog:")
+        print(catalog_json)
+        return
+
+    subprocess.run(rsync_cmd, check=True)
+    ssh(options, write_cmd, input=catalog_json, text=True)
+    ssh(options, index_cmd)
 
 
 def parse_arguments():
-    parser = argparse.ArgumentParser(description="Publish boxes to Vagrant Cloud")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument(
         "box_ver",
         nargs="?",
@@ -240,15 +264,15 @@ def parse_arguments():
     parser.add_argument("-f", "--box-file", default="", help="Path to a box file to publish")
     parser.add_argument(
         "-u",
-        "--username",
+        "--org",
         default="cheretbe",
-        help="Vagrant Cloud user name (default: cheretbe)",
+        help="Registry organization (default: cheretbe)",
     )
     parser.add_argument(
         "-n",
         "--box-name",
         default="",
-        help="Vagrant Cloud box name. Will try autodetection from box file name if not set",
+        help="Box name. Will try autodetection from box file name if not set",
     )
     parser.add_argument(
         "-s",
@@ -264,44 +288,59 @@ def parse_arguments():
         help="Batch mode (disables all interactive prompts)",
     )
     parser.add_argument(
-        "--hcp-client-id",
-        help="Hashicorp Cloud Portal client ID",
-    )
-    parser.add_argument(
-        "--hcp-client-secret",
-        help="Hashicorp Cloud Portal client secret",
-    )
-    parser.add_argument(
         "-p",
         "--provider",
         choices=KNOWN_PROVIDERS,
         default=None,
         help="Box provider (virtualbox or libvirt). Will try autodetection from box file name if not set.",
     )
+    parser.add_argument("--arch", default="amd64", help="Box architecture (default: amd64)")
+    parser.add_argument(
+        "--ssh-target",
+        default=os.environ.get("VAGRANT_REGISTRY_SSH_TARGET", ""),
+        help="Registry host as [user@]host (env: VAGRANT_REGISTRY_SSH_TARGET)",
+    )
+    parser.add_argument(
+        "--registry-dir",
+        default=os.environ.get("VAGRANT_REGISTRY_DIR", ""),
+        help="Registry data directory on the host (env: VAGRANT_REGISTRY_DIR)",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("VAGRANT_REGISTRY_URL", ""),
+        help="Public registry base URL used in catalogs (env: VAGRANT_REGISTRY_URL)",
+    )
     parser.add_argument(
         "-d",
         "--dry-run",
         action="store_true",
         default=False,
-        help=(
-            "Dry run mode (doesn't actually publish a box, just echoes vagrant "
-            "cloud command to be called)"
-        ),
+        help="Dry run mode (reads the current catalog, but doesn't upload or change anything)",
     )
-    return parser.parse_args()
+    options = parser.parse_args()
+    for option, env in (
+        ("ssh_target", "VAGRANT_REGISTRY_SSH_TARGET"),
+        ("registry_dir", "VAGRANT_REGISTRY_DIR"),
+        ("base_url", "VAGRANT_REGISTRY_URL"),
+    ):
+        if not getattr(options, option):
+            parser.error(f"--{option.replace('_', '-')} option or {env} environment variable is required")
+    options.registry_dir = options.registry_dir.rstrip("/")
+    options.base_url = options.base_url.rstrip("/")
+    return options
 
 
-def main():
+def main():  # pylint: disable=too-many-locals
+    # Keeps our messages in order with rsync/ssh output when stdout is piped
+    sys.stdout.reconfigure(line_buffering=True)
     options = parse_arguments()
+    check_prerequisites()
 
     if options.box_file == "":
         options.box_file = select_box_file(batch_mode=options.batch)
     print(f"Box file name: {options.box_file}")
     if not pathlib.Path(options.box_file).is_file():
         sys.exit(f"File doesn't exist: {options.box_file}")
-    cloud_user_name = options.username
-
-    setup_hcp_credentials(options)
 
     detected_name, detected_provider, detected_version = detect_box_info(options.box_file)
 
@@ -334,16 +373,23 @@ def main():
         if box_provider is None:
             sys.exit(1)
 
-    print(f"Publishing '{cloud_user_name}/{box_name}' {box_version}")
+    tag = f"{options.org}/{box_name}"
+    print(f"Publishing '{tag}' {box_version}")
 
-    current_version, is_new_box = get_current_cloud_box_version(cloud_user_name, box_name, box_provider)
+    catalog_path = f"{options.registry_dir}/{tag}/metadata.json"
+    print(f"Reading current catalog from {options.ssh_target}:{catalog_path}")
+    catalog = read_catalog(options, catalog_path)
+    is_new_box = catalog is None
+    current_version = get_current_version(catalog, box_provider)
     if current_version:
+        print(f"Currently released version of '{tag}' ({box_provider}): {current_version}")
         new_version = inc_version_release(
             new_base_version=box_version,
             current_version=current_version,
             separator=options.version_separator,
         )
     else:
+        print(f"There is no currently released version of '{tag}' ({box_provider})")
         new_version = box_version + options.version_separator + "0"
 
     box_description = get_box_description(batch_mode=options.batch, is_new_box=is_new_box)
@@ -352,26 +398,41 @@ def main():
 
     current_version_info = ""
     if current_version:
-        current_version_info = f", replacing currenly released version {current_version}"
+        current_version_info = f", replacing currently released version {current_version}"
     elif is_new_box:
         current_version_info = f", creating a new box\nNew box description: {box_description}"
     print(
-        f"This will release '{options.box_file}' as '{cloud_user_name}/{box_name}' "
-        f"version {new_version}" + current_version_info + f"\nVersion description: {version_description}"
+        f"This will release '{options.box_file}' as {options.base_url}/{tag} "
+        f"version {new_version} ({box_provider}/{options.arch})"
+        + current_version_info
+        + f"\nVersion description: {version_description}"
     )
     ask_for_confirmation(prompt="Do you want to continue?", batch_mode=options.batch, default=True)
 
+    rel_box_path = f"{tag}/versions/{new_version}/providers/{box_provider}/{options.arch}/vagrant.box"
+    print("Calculating SHA256 checksum")
+    provider_entry = {
+        "name": box_provider,
+        "architecture": options.arch,
+        "url": f"{options.base_url}/{rel_box_path}",
+        "checksum_type": "sha256",
+        "checksum": sha256sum(options.box_file),
+    }
+    new_catalog = update_catalog(
+        catalog, tag, box_description, new_version, version_description, provider_entry
+    )
+
     publish_box(
+        options,
         box_file=options.box_file,
-        cloud_user_name=cloud_user_name,
-        box_name=box_name,
-        box_version=new_version,
-        box_description=box_description,
-        version_description=version_description,
-        provider=box_provider,
-        dry_run_mode=options.dry_run,
+        catalog_path=catalog_path,
+        box_path=f"{options.registry_dir}/{rel_box_path}",
+        catalog=new_catalog,
     )
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"'{shlex.join(e.cmd[:2])} ...' failed with exit code {e.returncode}")
